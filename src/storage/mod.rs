@@ -1029,6 +1029,10 @@ mod tests {
         assert!(spend.sign_all_inputs(std::slice::from_ref(&key)));
 
         assert!(chain.mine_block("UTXO spend block").is_some());
+        chain.blocks[2].data = format!(
+            "reward_units={};fee_units=1;UTXO spend block",
+            crate::calculate_block_reward(2)
+        );
         chain.blocks[2].utxo_transactions.push(spend.clone());
         assert!(chain.blocks[2].mine());
 

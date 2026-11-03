@@ -1233,16 +1233,16 @@ impl Blockchain {
         let mut ledger = initial_ledger.clone();
 
         for block in self.blocks.iter().skip(1) {
-            for transaction in &block.utxo_transactions {
-                if ledger.apply_transaction(transaction).is_err() {
-                    return None;
-                }
+            let total_fees = apply_block_utxo_transactions(&mut ledger, block).ok()?;
+
+            if claimed_block_fees(block)? != total_fees {
+                return None;
             }
 
-            let reward = calculate_block_reward(block.height);
+            let subsidy = calculate_block_reward(block.height);
+            let miner_reward = subsidy.checked_add(total_fees)?;
 
-            // Skip zero rewards and reject invalid outputs or outpoint collisions.
-            if insert_block_reward_utxo(&mut ledger, block, reward).is_err() {
+            if insert_block_reward_utxo(&mut ledger, block, miner_reward).is_err() {
                 return None;
             }
         }
@@ -1275,6 +1275,43 @@ fn block_reward_outpoint(block: &Block) -> UtxoOutPoint {
     UtxoOutPoint {
         transaction_id: Sha256::digest(&bytes).into(),
         output_index: 0,
+    }
+}
+
+/// Calculates and applies all UTXO transactions in a block in order.
+/// Returns the total transaction fees collected.
+fn apply_block_utxo_transactions(
+    ledger: &mut UtxoLedger,
+    block: &Block,
+) -> Result<u64, UtxoValidationError> {
+    let mut total_fees = 0u64;
+
+    for transaction in &block.utxo_transactions {
+        let fee = ledger.transaction_fee(transaction)?;
+
+        total_fees = total_fees
+            .checked_add(fee)
+            .ok_or(UtxoValidationError::ValueOverflow)?;
+
+        ledger.apply_transaction(transaction)?;
+    }
+
+    Ok(total_fees)
+}
+
+/// Reads the transaction fee amount committed to a block.
+fn claimed_block_fees(block: &Block) -> Option<u64> {
+    let reward_prefix = format!("reward_units={};", calculate_block_reward(block.height));
+
+    let remaining = block.data.strip_prefix(&reward_prefix)?;
+
+    match remaining.strip_prefix("fee_units=") {
+        Some(value) => {
+            let (amount, _) = value.split_once(';')?;
+            amount.parse::<u64>().ok()
+        }
+        None if block.utxo_transactions.is_empty() => Some(0),
+        None => None,
     }
 }
 
@@ -1402,6 +1439,10 @@ mod unit_tests {
         let spend = sample_spend(&key, reward_outpoint, INITIAL_BLOCK_REWARD_UNITS - 1);
 
         assert!(chain.mine_block("later spend block").is_some());
+        chain.blocks[2].data = format!(
+            "reward_units={};fee_units=1;later spend block",
+            calculate_block_reward(2)
+        );
         chain.blocks[2].utxo_transactions.push(spend);
         assert!(chain.blocks[2].mine());
 
@@ -2021,6 +2062,10 @@ mod unit_tests {
         let mut chain = Blockchain::new(0);
 
         assert!(chain.mine_block("utxo spend block").is_some());
+        chain.blocks[1].data = format!(
+            "reward_units={};fee_units=10;UTXO transaction",
+            calculate_block_reward(1)
+        );
         chain.blocks[1].utxo_transactions.push(transaction);
         assert!(chain.blocks[1].mine());
 
@@ -2042,6 +2087,10 @@ mod unit_tests {
         let mut chain = Blockchain::new(0);
 
         assert!(chain.mine_block("invalid utxo spend test").is_some());
+        chain.blocks[1].data = format!(
+            "reward_units={};fee_units=10;UTXO transaction",
+            calculate_block_reward(1)
+        );
         chain.blocks[1].utxo_transactions.push(transaction);
         assert!(chain.blocks[1].mine());
 
@@ -2083,6 +2132,79 @@ mod unit_tests {
     }
 
     #[test]
+    fn miner_receives_block_subsidy_plus_transaction_fees() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+        let (outpoint, output) = sample_utxo(&key, 100);
+
+        let mut initial_ledger = UtxoLedger::new();
+        initial_ledger
+            .insert_initial_output(outpoint.clone(), output)
+            .expect("initial output should be valid");
+
+        let transaction = sample_spend(&key, outpoint, 90);
+        let mut chain = Blockchain::new(0);
+
+        assert!(chain
+            .mine_block_to("miner fee reward test", miner_address)
+            .is_some());
+
+        let subsidy = calculate_block_reward(1);
+
+        chain.blocks[1].data = format!("reward_units={subsidy};fee_units=10;miner fee reward test");
+        chain.blocks[1].utxo_transactions.push(transaction);
+        assert!(chain.blocks[1].mine());
+
+        let ledger = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("valid fee-bearing block should replay");
+
+        let reward_outpoint = block_reward_outpoint(&chain.blocks[1]);
+        let reward_output = ledger
+            .get_unspent(&reward_outpoint)
+            .expect("miner reward should exist");
+
+        assert_eq!(reward_output.amount_units, subsidy + 10);
+
+        // Transaction fees are not newly issued coins.
+        assert_eq!(chain.issued_units, subsidy);
+    }
+
+    #[test]
+    fn rejects_block_claiming_more_fees_than_transactions_generate() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let (outpoint, output) = sample_utxo(&key, 100);
+
+        let mut initial_ledger = UtxoLedger::new();
+        initial_ledger
+            .insert_initial_output(outpoint.clone(), output)
+            .expect("initial output should be valid");
+
+        let transaction = sample_spend(&key, outpoint, 90);
+        let mut chain = Blockchain::new(0);
+
+        let previous_len = chain.blocks.len();
+        let previous_issued = chain.issued_units;
+        let subsidy = calculate_block_reward(1);
+
+        let mut candidate = Block::new(
+            1,
+            chain.latest_block().hash.clone(),
+            format!("reward_units={subsidy};fee_units=9;incorrect fee claim"),
+            chain.difficulty,
+        );
+
+        candidate.utxo_transactions.push(transaction);
+        assert!(candidate.mine());
+
+        let result = chain.accept_block_with_utxo_ledger(candidate, &initial_ledger);
+
+        assert_eq!(result, Err(BlockAcceptanceError::InvalidUtxoLedger));
+        assert_eq!(chain.blocks.len(), previous_len);
+        assert_eq!(chain.issued_units, previous_issued);
+    }
+
+    #[test]
     fn accepts_candidate_block_with_utxo_ledger() {
         let key = SigningKey::from_bytes(&rand::random());
         let (outpoint, output) = sample_utxo(&key, 100);
@@ -2099,7 +2221,7 @@ mod unit_tests {
         let mut candidate = Block::new(
             1,
             chain.latest_block().hash.clone(),
-            format!("reward_units={reward};accepted UTXO spend"),
+            format!("reward_units={reward};fee_units=10;accepted UTXO spend"),
             chain.difficulty,
         );
         candidate.utxo_transactions.push(transaction);
@@ -2138,7 +2260,7 @@ mod unit_tests {
         let mut candidate = Block::new(
             1,
             chain.latest_block().hash.clone(),
-            format!("reward_units={reward};invalid signature test"),
+            format!("reward_units={reward};fee_units=10;invalid signature test"),
             chain.difficulty,
         );
         candidate.utxo_transactions.push(transaction);
@@ -2167,7 +2289,7 @@ mod unit_tests {
         let mut first = Block::new(
             1,
             chain.latest_block().hash.clone(),
-            format!("reward_units={first_reward};first spend"),
+            format!("reward_units={first_reward};fee_units=10;first spend"),
             chain.difficulty,
         );
         first
@@ -2184,7 +2306,7 @@ mod unit_tests {
         let mut second = Block::new(
             previous_len as u64,
             chain.latest_block().hash.clone(),
-            format!("reward_units={second_reward};double spend"),
+            format!("reward_units={second_reward};fee_units=20;double spend"),
             chain.difficulty,
         );
         second
