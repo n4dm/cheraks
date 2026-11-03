@@ -445,6 +445,32 @@ impl UtxoTransaction {
 }
 
 impl UtxoLedger {
+    /// Calculates the fee of a valid transaction using the current ledger state.
+    pub fn transaction_fee(&self, tx: &UtxoTransaction) -> Result<u64, UtxoValidationError> {
+        tx.validate(&self.unspent, &self.spent)?;
+
+        let input_total = tx.inputs.iter().try_fold(0u64, |total, input| {
+            let previous = self
+                .unspent
+                .get(&input.previous_output)
+                .ok_or(UtxoValidationError::InputNotFound)?;
+
+            total
+                .checked_add(previous.amount_units)
+                .ok_or(UtxoValidationError::ValueOverflow)
+        })?;
+
+        let output_total = tx.outputs.iter().try_fold(0u64, |total, output| {
+            total
+                .checked_add(output.amount_units)
+                .ok_or(UtxoValidationError::ValueOverflow)
+        })?;
+
+        input_total
+            .checked_sub(output_total)
+            .ok_or(UtxoValidationError::OutputsExceedInputs)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1683,6 +1709,7 @@ mod unit_tests {
             amount_units: 30,
         });
         assert!(tx.sign_all_inputs(std::slice::from_ref(&key)));
+        assert_eq!(ledger.transaction_fee(&tx), Ok(10));
 
         let txid = ledger.apply_transaction(&tx).unwrap();
         let first = ledger
@@ -2401,3 +2428,5 @@ mod unit_tests {
 }
 
 pub mod storage;
+
+pub mod mempool;

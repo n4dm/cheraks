@@ -1,8 +1,10 @@
 use rusqlite::{Connection, Result};
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::{
-    Block, SignedTransaction, Transaction, UtxoInput, UtxoOutPoint, UtxoOutput, UtxoTransaction,
+    Block, SignedTransaction, Transaction, UtxoInput, UtxoLedger, UtxoOutPoint, UtxoOutput,
+    UtxoTransaction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -379,6 +381,9 @@ pub enum StorageError {
     InvalidMetadata(&'static str),
     IndexMismatch(u64),
     IntegerOutOfRange,
+    MissingUtxoState,
+    InvalidUtxoLedger,
+    UtxoStateMismatch,
 }
 
 impl std::fmt::Display for StorageError {
@@ -393,6 +398,11 @@ impl std::fmt::Display for StorageError {
             }
             Self::IntegerOutOfRange => {
                 write!(f, "integer value is outside SQLite's supported range")
+            }
+            Self::MissingUtxoState => write!(f, "database has no persisted UTXO state"),
+            Self::InvalidUtxoLedger => write!(f, "blockchain UTXO replay is invalid"),
+            Self::UtxoStateMismatch => {
+                write!(f, "persisted UTXO state does not match blockchain history")
             }
         }
     }
@@ -481,6 +491,109 @@ pub fn save_blockchain(
     Ok(())
 }
 
+/// Saves blockchain history and its verified UTXO ledger atomically.
+///
+/// The supplied ledger must exactly match replaying the blockchain from
+/// the trusted initial ledger. Existing blockchain and UTXO data are replaced
+/// together in one SQLite transaction.
+pub fn save_blockchain_with_utxo_ledger(
+    connection: &mut Connection,
+    chain: &crate::Blockchain,
+    initial_ledger: &UtxoLedger,
+    ledger: &UtxoLedger,
+) -> Result<(), StorageError> {
+    let expected_ledger = chain
+        .replay_utxo_ledger(initial_ledger)
+        .ok_or(StorageError::InvalidUtxoLedger)?;
+
+    if &expected_ledger != ledger {
+        return Err(StorageError::UtxoStateMismatch);
+    }
+
+    let stored = StoredBlockchain::from_chain(chain);
+    let transaction = connection.transaction()?;
+
+    transaction.execute("DELETE FROM blocks", [])?;
+    transaction.execute("DELETE FROM chain_metadata", [])?;
+    transaction.execute("DELETE FROM utxos", [])?;
+    transaction.execute("DELETE FROM spent_outputs", [])?;
+
+    {
+        let mut statement = transaction.prepare(
+            "INSERT INTO blocks (height, hash, previous_hash, payload)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+
+        for block in &stored.blocks {
+            let height =
+                i64::try_from(block.height).map_err(|_| StorageError::IntegerOutOfRange)?;
+            let hash = decode_array::<32>(&block.hash)?;
+            let payload = block.to_json()?;
+
+            statement.execute(rusqlite::params![
+                height,
+                hash.as_slice(),
+                block.previous_hash,
+                payload,
+            ])?;
+        }
+    }
+
+    transaction.execute(
+        "INSERT INTO chain_metadata (key, value) VALUES ('difficulty', ?1)",
+        [stored.difficulty.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT INTO chain_metadata (key, value) VALUES ('issued_units', ?1)",
+        [stored.issued_units.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT INTO chain_metadata (key, value) VALUES ('utxo_state_version', '1')",
+        [],
+    )?;
+
+    {
+        let mut statement = transaction.prepare(
+            "INSERT INTO utxos
+             (transaction_id, output_index, recipient, amount_units)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+
+        for (outpoint, output) in ledger.unspent_entries() {
+            let output_index = i64::from(outpoint.output_index);
+            let amount = output.amount_units.to_be_bytes();
+
+            statement.execute(rusqlite::params![
+                outpoint.transaction_id.as_slice(),
+                output_index,
+                output.recipient,
+                amount.as_slice(),
+            ])?;
+        }
+    }
+
+    {
+        let mut statement = transaction.prepare(
+            "INSERT INTO spent_outputs
+             (transaction_id, output_index, spent_by_txid)
+             VALUES (?1, ?2, ?3)",
+        )?;
+
+        for (outpoint, spending_txid) in ledger.spent_entries() {
+            let output_index = i64::from(outpoint.output_index);
+
+            statement.execute(rusqlite::params![
+                outpoint.transaction_id.as_slice(),
+                output_index,
+                spending_txid.as_slice(),
+            ])?;
+        }
+    }
+
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Loads block history from SQLite and validates the reconstructed chain.
 pub fn load_blockchain(connection: &Connection) -> Result<crate::Blockchain, StorageError> {
     let read_metadata = |key: &'static str| -> Result<String, StorageError> {
@@ -542,6 +655,139 @@ pub fn load_blockchain(connection: &Connection) -> Result<crate::Blockchain, Sto
     }
     .into_chain()
     .map_err(StorageError::Format)
+}
+
+/// Loads blockchain history and verifies its persisted UTXO state.
+///
+/// The UTXO state is independently reconstructed by replaying the chain
+/// from the caller's trusted initial ledger. Persisted rows must match it.
+pub fn load_blockchain_with_utxo_ledger(
+    connection: &Connection,
+    initial_ledger: &UtxoLedger,
+) -> Result<(crate::Blockchain, UtxoLedger), StorageError> {
+    let transaction = connection.unchecked_transaction()?;
+    let chain = load_blockchain(&transaction)?;
+
+    let state_version = transaction
+        .query_row(
+            "SELECT value FROM chain_metadata WHERE key = 'utxo_state_version'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => StorageError::MissingUtxoState,
+            other => StorageError::Database(other),
+        })?;
+
+    if state_version != "1" {
+        return Err(StorageError::InvalidMetadata("utxo_state_version"));
+    }
+
+    let expected = chain
+        .replay_utxo_ledger(initial_ledger)
+        .ok_or(StorageError::InvalidUtxoLedger)?;
+
+    let mut stored_unspent = HashMap::new();
+    {
+        let mut statement = transaction.prepare(
+            "SELECT transaction_id, output_index, recipient, amount_units
+             FROM utxos",
+        )?;
+
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (transaction_id, output_index, recipient, amount_bytes) = row?;
+
+            let transaction_id: [u8; 32] = transaction_id
+                .try_into()
+                .map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let output_index =
+                u32::try_from(output_index).map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let amount_bytes: [u8; 8] = amount_bytes
+                .try_into()
+                .map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let outpoint = UtxoOutPoint {
+                transaction_id,
+                output_index,
+            };
+            let output = UtxoOutput {
+                recipient,
+                amount_units: u64::from_be_bytes(amount_bytes),
+            };
+
+            if stored_unspent.insert(outpoint, output).is_some() {
+                return Err(StorageError::UtxoStateMismatch);
+            }
+        }
+    }
+
+    let mut stored_spent = HashMap::new();
+    {
+        let mut statement = transaction.prepare(
+            "SELECT transaction_id, output_index, spent_by_txid
+             FROM spent_outputs",
+        )?;
+
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+
+        for row in rows {
+            let (transaction_id, output_index, spent_by_txid) = row?;
+
+            let transaction_id: [u8; 32] = transaction_id
+                .try_into()
+                .map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let output_index =
+                u32::try_from(output_index).map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let spent_by_txid: [u8; 32] = spent_by_txid
+                .try_into()
+                .map_err(|_| StorageError::UtxoStateMismatch)?;
+
+            let outpoint = UtxoOutPoint {
+                transaction_id,
+                output_index,
+            };
+
+            if stored_spent.insert(outpoint, spent_by_txid).is_some() {
+                return Err(StorageError::UtxoStateMismatch);
+            }
+        }
+    }
+
+    let expected_unspent: HashMap<_, _> = expected
+        .unspent_entries()
+        .map(|(outpoint, output)| (outpoint.clone(), output.clone()))
+        .collect();
+
+    let expected_spent: HashMap<_, _> = expected
+        .spent_entries()
+        .map(|(outpoint, txid)| (outpoint.clone(), *txid))
+        .collect();
+
+    if stored_unspent != expected_unspent || stored_spent != expected_spent {
+        return Err(StorageError::UtxoStateMismatch);
+    }
+
+    transaction.commit()?;
+    Ok((chain, expected))
 }
 
 #[cfg(test)]
@@ -686,5 +932,211 @@ mod tests {
         assert_eq!(restored.difficulty(), chain.difficulty());
         assert_eq!(restored.issued_units(), chain.issued_units());
         assert_eq!(restored.latest_block().hash(), chain.latest_block().hash());
+    }
+
+    #[test]
+    fn sqlite_utxo_state_survives_save_and_load() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+
+        let mut chain = crate::Blockchain::new(0);
+        assert!(chain
+            .mine_block_to("UTXO persistence test", miner_address)
+            .is_some());
+
+        let initial_ledger = UtxoLedger::new();
+        let ledger = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("valid chain should replay successfully");
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+
+        save_blockchain_with_utxo_ledger(&mut connection, &chain, &initial_ledger, &ledger)
+            .unwrap();
+
+        let (restored_chain, restored_ledger) =
+            load_blockchain_with_utxo_ledger(&connection, &initial_ledger).unwrap();
+
+        assert_eq!(
+            restored_chain.latest_block().hash(),
+            chain.latest_block().hash()
+        );
+        assert_eq!(restored_ledger, ledger);
+    }
+
+    #[test]
+    fn rejects_tampered_persisted_utxo_state() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+
+        let mut chain = crate::Blockchain::new(0);
+        assert!(chain
+            .mine_block_to("UTXO tampering test", miner_address)
+            .is_some());
+
+        let initial_ledger = UtxoLedger::new();
+        let ledger = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("valid chain should replay successfully");
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+
+        save_blockchain_with_utxo_ledger(&mut connection, &chain, &initial_ledger, &ledger)
+            .unwrap();
+
+        let changed_rows = connection
+            .execute("UPDATE utxos SET amount_units = zeroblob(8)", [])
+            .unwrap();
+
+        assert!(changed_rows > 0);
+
+        assert!(matches!(
+            load_blockchain_with_utxo_ledger(&connection, &initial_ledger),
+            Err(StorageError::UtxoStateMismatch)
+        ));
+    }
+
+    #[test]
+    fn sqlite_preserves_spent_and_unspent_outputs() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let miner_address = crate::encode_hex(&key.verifying_key().to_bytes());
+
+        let recipient_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let recipient_address = crate::encode_hex(&recipient_key.verifying_key().to_bytes());
+
+        let mut chain = crate::Blockchain::new(0);
+
+        assert!(chain
+            .mine_block_to("UTXO spend source", miner_address)
+            .is_some());
+
+        let reward_outpoint = crate::block_reward_outpoint(&chain.blocks[1]);
+
+        let mut spend = UtxoTransaction {
+            inputs: vec![UtxoInput {
+                previous_output: reward_outpoint.clone(),
+                public_key: [0u8; 32],
+                signature: [0u8; 64],
+            }],
+            outputs: vec![UtxoOutput {
+                recipient: recipient_address,
+                amount_units: crate::INITIAL_BLOCK_REWARD_UNITS - 1,
+            }],
+        };
+
+        assert!(spend.sign_all_inputs(std::slice::from_ref(&key)));
+
+        assert!(chain.mine_block("UTXO spend block").is_some());
+        chain.blocks[2].utxo_transactions.push(spend.clone());
+        assert!(chain.blocks[2].mine());
+
+        let initial_ledger = UtxoLedger::new();
+        let ledger = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("chain with a valid spend should replay");
+
+        let new_outpoint = UtxoOutPoint {
+            transaction_id: spend.transaction_id(),
+            output_index: 0,
+        };
+
+        assert!(ledger.is_spent(&reward_outpoint));
+        assert_eq!(
+            ledger.get_unspent(&new_outpoint).unwrap().amount_units,
+            crate::INITIAL_BLOCK_REWARD_UNITS - 1
+        );
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+
+        save_blockchain_with_utxo_ledger(&mut connection, &chain, &initial_ledger, &ledger)
+            .unwrap();
+
+        let (restored_chain, restored_ledger) =
+            load_blockchain_with_utxo_ledger(&connection, &initial_ledger).unwrap();
+
+        assert_eq!(
+            restored_chain.latest_block().hash(),
+            chain.latest_block().hash()
+        );
+        assert!(restored_ledger.is_spent(&reward_outpoint));
+        assert!(restored_ledger.get_unspent(&reward_outpoint).is_none());
+        assert_eq!(
+            restored_ledger
+                .get_unspent(&new_outpoint)
+                .unwrap()
+                .amount_units,
+            crate::INITIAL_BLOCK_REWARD_UNITS - 1
+        );
+        assert_eq!(restored_ledger, ledger);
+    }
+
+    #[test]
+    fn failed_utxo_save_rolls_back_to_previous_state() {
+        let first_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let first_address = encode_hex(&first_key.verifying_key().to_bytes());
+
+        let mut original_chain = crate::Blockchain::new(0);
+        assert!(original_chain
+            .mine_block_to("Original persisted chain", first_address)
+            .is_some());
+
+        let initial_ledger = UtxoLedger::new();
+        let original_ledger = original_chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("original chain should replay");
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+
+        save_blockchain_with_utxo_ledger(
+            &mut connection,
+            &original_chain,
+            &initial_ledger,
+            &original_ledger,
+        )
+        .unwrap();
+
+        let second_key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let second_address = encode_hex(&second_key.verifying_key().to_bytes());
+
+        let mut replacement_chain = crate::Blockchain::new(0);
+        assert!(replacement_chain
+            .mine_block_to("Replacement chain", second_address)
+            .is_some());
+
+        let replacement_ledger = replacement_chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("replacement chain should replay");
+
+        connection
+            .execute_batch(
+                "CREATE TRIGGER force_utxo_insert_failure
+                 BEFORE INSERT ON utxos
+                 BEGIN
+                     SELECT RAISE(ABORT, 'forced UTXO insert failure');
+                 END;",
+            )
+            .unwrap();
+
+        let save_result = save_blockchain_with_utxo_ledger(
+            &mut connection,
+            &replacement_chain,
+            &initial_ledger,
+            &replacement_ledger,
+        );
+
+        assert!(matches!(save_result, Err(StorageError::Database(_))));
+
+        let (restored_chain, restored_ledger) =
+            load_blockchain_with_utxo_ledger(&connection, &initial_ledger).unwrap();
+
+        assert_eq!(
+            restored_chain.latest_block().hash(),
+            original_chain.latest_block().hash()
+        );
+        assert_eq!(restored_ledger, original_ledger);
     }
 }
