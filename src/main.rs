@@ -179,6 +179,24 @@ fn run() -> Result<(), Box<dyn Error>> {
             require_database(&database_path)?;
             show_balance_cli(&database_path, config.network_id, args[3].as_str())
         }
+        "mempool" => {
+            if args.len() != 3 {
+                print_usage();
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "mempool does not take extra arguments").into());
+            }
+            require_database(&database_path)?;
+            let connection = Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let (_chain, confirmed_ledger) = load_confirmed_ledger(&connection, config.network_id)?;
+            let pool = load_or_create_mempool(network_name, &confirmed_ledger)?;
+            let txs: Vec<_> = pool.transactions().collect();
+            println!("Pending mempool transactions: {}", txs.len());
+            for (idx, tx) in txs.iter().enumerate() {
+                let tx_id_hex: String = tx.transaction_id().iter().map(|b| format!("{b:02x}")).collect();
+                let total_out: u64 = tx.outputs.iter().map(|o| o.amount_units).sum();
+                println!("  [{}] id={} inputs={} outputs={} total_out_units={}", idx + 1, tx_id_hex, tx.inputs.len(), tx.outputs.len(), total_out);
+            }
+            Ok(())
+        }
         _ => {
             print_usage();
             Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown command").into())
@@ -664,5 +682,6 @@ fn print_usage() {
     eprintln!("  cheraks --network <mainnet|testnet> wallet-create [wallet_path]");
     eprintln!("  cheraks --network <mainnet|testnet> wallet-address [wallet_path]");
     eprintln!("  cheraks --network <mainnet|testnet> balance <address>");
+    eprintln!("  cheraks --network <mainnet|testnet> mempool");
     eprintln!("  cheraks --network <mainnet|testnet> send <to_address> <amount_units> [fee_units] [wallet_path]");
 }
