@@ -197,6 +197,32 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
+        "tx" => {
+        if args.len() != 4 {
+            print_usage();
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected tx <tx_id_hex>").into());
+        }
+        require_database(&database_path)?;
+        let query_id = args[3].trim().to_lowercase();
+        let connection = Connection::open_with_flags(&database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let (_chain, _confirmed_ledger) = load_confirmed_ledger(&connection, config.network_id)?;
+        match storage::find_utxo_transaction_in_db(&connection, &query_id) {
+            Ok(Some((height, block_hash, tx))) => {
+                let total_out: u64 = tx.outputs.iter().map(|o| o.amount_units).sum();
+                println!("Confirmed transaction: {query_id}");
+                println!("Block height: {height} | Block hash: {block_hash}");
+                println!("Inputs: {} | Outputs: {} | Total output units: {total_out}", tx.inputs.len(), tx.outputs.len());
+                for (i, out) in tx.outputs.iter().enumerate() {
+                    println!("  output[{i}]: to={} amount_units={}", out.recipient, out.amount_units);
+                }
+            }
+            Ok(None) => {
+                println!("Transaction not found in confirmed blocks: {query_id}");
+            }
+            Err(e) => return Err(io::Error::other(e.to_string()).into()),
+        }
+        Ok(())
+    }
         _ => {
             print_usage();
             Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown command").into())
@@ -683,5 +709,6 @@ fn print_usage() {
     eprintln!("  cheraks --network <mainnet|testnet> wallet-address [wallet_path]");
     eprintln!("  cheraks --network <mainnet|testnet> balance <address>");
     eprintln!("  cheraks --network <mainnet|testnet> mempool");
+    eprintln!("  cheraks --network <mainnet|testnet> tx <tx_id_hex>");
     eprintln!("  cheraks --network <mainnet|testnet> send <to_address> <amount_units> [fee_units] [wallet_path]");
 }

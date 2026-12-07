@@ -816,6 +816,25 @@ pub fn load_blockchain_with_utxo_ledger(
     Ok((chain, expected))
 }
 
+pub fn find_utxo_transaction_in_db(connection: &Connection, query_id_hex: &str) -> Result<Option<(i64, String, crate::UtxoTransaction)>, StorageError> {
+    let mut stmt = connection.prepare("SELECT height, hash, payload FROM blocks ORDER BY height ASC")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?;
+    for row in rows {
+        let (height, block_hash, payload_json) = row?;
+        let val: serde_json::Value = serde_json::from_str(&payload_json).map_err(StorageFormatError::Json)?;
+        let txs_val = val.get("utxo_transactions").and_then(|v| v.as_array()).ok_or(StorageFormatError::InvalidBlockProof)?;
+        let txs: Vec<crate::UtxoTransaction> = serde_json::from_value(serde_json::Value::Array(txs_val.clone())).map_err(StorageFormatError::Json)?;
+        for tx in &txs {
+            let tx_id_hex: String = tx.transaction_id().iter().map(|b| format!("{b:02x}")).collect();
+            if tx_id_hex == query_id_hex {
+                return Ok(Some((height, block_hash, tx.clone())));
+            }
+        }
+    }
+    Ok(None)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
