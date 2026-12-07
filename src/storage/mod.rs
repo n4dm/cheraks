@@ -8,12 +8,13 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-const BLOCK_FORMAT_VERSION: u32 = 1;
+const BLOCK_FORMAT_VERSION: u32 = 3;
 
 /// Versioned database representation of a complete blockchain.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredBlockchain {
     pub format_version: u32,
+    pub network_id_hex: String,
     pub difficulty: usize,
     pub issued_units: u64,
     pub blocks: Vec<StoredBlock>,
@@ -24,6 +25,7 @@ impl StoredBlockchain {
     pub fn from_chain(chain: &crate::Blockchain) -> Self {
         Self {
             format_version: BLOCK_FORMAT_VERSION,
+            network_id_hex: encode_hex(&chain.network_id()),
             difficulty: chain.difficulty,
             issued_units: chain.issued_units,
             blocks: chain.blocks.iter().map(StoredBlock::from_block).collect(),
@@ -36,13 +38,15 @@ impl StoredBlockchain {
             return Err(StorageFormatError::UnsupportedVersion(self.format_version));
         }
 
+        let network_id = decode_array::<32>(&self.network_id_hex)?;
+
         let blocks = self
             .blocks
             .into_iter()
             .map(StoredBlock::into_block)
             .collect::<Result<Vec<_>, _>>()?;
 
-        crate::Blockchain::from_storage(blocks, self.difficulty, self.issued_units)
+        crate::Blockchain::from_storage(blocks, self.difficulty, self.issued_units, network_id)
             .ok_or(StorageFormatError::InvalidBlockChain)
     }
 }
@@ -50,6 +54,7 @@ impl StoredBlockchain {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredBlock {
     pub format_version: u32,
+    pub network_id_hex: String,
     pub height: u64,
     pub timestamp: u64,
     pub previous_hash: String,
@@ -100,6 +105,7 @@ pub struct StoredUtxoOutput {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredUtxoTransaction {
+    pub network_id_hex: String,
     pub inputs: Vec<StoredUtxoInput>,
     pub outputs: Vec<StoredUtxoOutput>,
 }
@@ -119,6 +125,7 @@ impl StoredBlock {
     pub fn from_block(block: &Block) -> Self {
         Self {
             format_version: BLOCK_FORMAT_VERSION,
+            network_id_hex: encode_hex(&block.network_id()),
             height: block.height(),
             timestamp: block.timestamp(),
             previous_hash: block.previous_hash().to_owned(),
@@ -148,6 +155,7 @@ impl StoredBlock {
                 .utxo_transactions()
                 .iter()
                 .map(|tx| StoredUtxoTransaction {
+                    network_id_hex: encode_hex(&tx.network_id),
                     inputs: tx
                         .inputs
                         .iter()
@@ -238,11 +246,16 @@ impl StoredBlock {
                     })
                     .collect();
 
-                Ok(UtxoTransaction { inputs, outputs })
+                Ok(UtxoTransaction {
+                    network_id: decode_array::<32>(&tx.network_id_hex)?,
+                    inputs,
+                    outputs,
+                })
             })
             .collect::<Result<Vec<_>, StorageFormatError>>()?;
 
         Block::from_storage(crate::BlockStorageData {
+            network_id: decode_array::<32>(&self.network_id_hex)?,
             height: self.height,
             timestamp: self.timestamp,
             previous_hash: self.previous_hash,
@@ -456,6 +469,8 @@ pub fn save_blockchain(
 
     transaction.execute("DELETE FROM blocks", [])?;
     transaction.execute("DELETE FROM chain_metadata", [])?;
+    transaction.execute("DELETE FROM utxos", [])?;
+    transaction.execute("DELETE FROM spent_outputs", [])?;
 
     {
         let mut statement = transaction.prepare(
@@ -485,6 +500,10 @@ pub fn save_blockchain(
     transaction.execute(
         "INSERT INTO chain_metadata (key, value) VALUES ('issued_units', ?1)",
         [stored.issued_units.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT INTO chain_metadata (key, value) VALUES ('network_id', ?1)",
+        [&stored.network_id_hex],
     )?;
 
     transaction.commit()?;
@@ -546,6 +565,10 @@ pub fn save_blockchain_with_utxo_ledger(
     transaction.execute(
         "INSERT INTO chain_metadata (key, value) VALUES ('issued_units', ?1)",
         [stored.issued_units.to_string()],
+    )?;
+    transaction.execute(
+        "INSERT INTO chain_metadata (key, value) VALUES ('network_id', ?1)",
+        [&stored.network_id_hex],
     )?;
     transaction.execute(
         "INSERT INTO chain_metadata (key, value) VALUES ('utxo_state_version', '1')",
@@ -615,6 +638,8 @@ pub fn load_blockchain(connection: &Connection) -> Result<crate::Blockchain, Sto
     let issued_units = read_metadata("issued_units")?
         .parse::<u64>()
         .map_err(|_| StorageError::InvalidMetadata("issued_units"))?;
+    let network_id_hex = read_metadata("network_id")?;
+    decode_array::<32>(&network_id_hex).map_err(|_| StorageError::InvalidMetadata("network_id"))?;
 
     let mut blocks = Vec::new();
     let mut statement = connection.prepare(
@@ -649,6 +674,7 @@ pub fn load_blockchain(connection: &Connection) -> Result<crate::Blockchain, Sto
 
     StoredBlockchain {
         format_version: BLOCK_FORMAT_VERSION,
+        network_id_hex,
         difficulty,
         issued_units,
         blocks,
@@ -878,6 +904,66 @@ mod tests {
     }
 
     #[test]
+    fn stored_utxo_transaction_preserves_network_id_in_json() {
+        let network_id = crate::network::NetworkConfig::testnet().network_id;
+
+        let stored = StoredUtxoTransaction {
+            network_id_hex: encode_hex(&network_id),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+        };
+
+        let json = serde_json::to_string(&stored).unwrap();
+        let restored: StoredUtxoTransaction = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(
+            decode_array::<32>(&restored.network_id_hex).unwrap(),
+            network_id
+        );
+    }
+
+    #[test]
+    fn testnet_blockchain_survives_json_and_sqlite_round_trip() {
+        let network_id = crate::network::NetworkConfig::testnet().network_id;
+        let chain = crate::Blockchain::new_for_network(0, network_id);
+
+        let stored = StoredBlockchain::from_chain(&chain);
+        let json = serde_json::to_string(&stored).unwrap();
+        let decoded: StoredBlockchain = serde_json::from_str(&json).unwrap();
+        let json_restored = decoded.into_chain().unwrap();
+
+        assert_eq!(json_restored.network_id(), network_id);
+        assert_eq!(json_restored.latest_block().network_id(), network_id);
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+        save_blockchain(&mut connection, &chain).unwrap();
+
+        let sqlite_restored = load_blockchain(&connection).unwrap();
+        assert_eq!(sqlite_restored.network_id(), network_id);
+        assert_eq!(sqlite_restored.latest_block().network_id(), network_id);
+    }
+
+    #[test]
+    fn rejects_sqlite_chain_with_tampered_network_metadata() {
+        let testnet_id = crate::network::NetworkConfig::testnet().network_id;
+        let chain = crate::Blockchain::new_for_network(0, testnet_id);
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+        save_blockchain(&mut connection, &chain).unwrap();
+
+        connection
+            .execute(
+                "UPDATE chain_metadata SET value = ?1 WHERE key = 'network_id'",
+                [encode_hex(&crate::cheraks_mainnet_id())],
+            )
+            .unwrap();
+
+        assert!(load_blockchain(&connection).is_err());
+    }
+
+    #[test]
     fn complete_blockchain_survives_json_round_trip() {
         let chain = crate::Blockchain::new(0);
         let stored = StoredBlockchain::from_chain(&chain);
@@ -932,6 +1018,76 @@ mod tests {
         assert_eq!(restored.difficulty(), chain.difficulty());
         assert_eq!(restored.issued_units(), chain.issued_units());
         assert_eq!(restored.latest_block().hash(), chain.latest_block().hash());
+    }
+
+    #[test]
+    fn history_only_save_clears_previous_utxo_state() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+
+        let mut original_chain = crate::Blockchain::new(0);
+        assert!(original_chain
+            .mine_block_to("Original chain with UTXO state", miner_address)
+            .is_some());
+
+        let initial_ledger = UtxoLedger::new();
+        let original_ledger = original_chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("original chain should replay");
+
+        let mut connection = Connection::open_in_memory().unwrap();
+        initialize_schema(&mut connection).unwrap();
+
+        save_blockchain_with_utxo_ledger(
+            &mut connection,
+            &original_chain,
+            &initial_ledger,
+            &original_ledger,
+        )
+        .unwrap();
+
+        // Add a spent-output record so both UTXO tables contain old state.
+        connection
+            .execute(
+                "INSERT INTO spent_outputs
+                 (transaction_id, output_index, spent_by_txid)
+                 VALUES (zeroblob(32), 0, zeroblob(32))",
+                [],
+            )
+            .unwrap();
+
+        let old_utxo_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM utxos", [], |row| row.get(0))
+            .unwrap();
+        let old_spent_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM spent_outputs", [], |row| row.get(0))
+            .unwrap();
+
+        assert!(old_utxo_count > 0);
+        assert!(old_spent_count > 0);
+
+        // Replace history without supplying a UTXO snapshot.
+        let replacement_chain = crate::Blockchain::new(0);
+        save_blockchain(&mut connection, &replacement_chain).unwrap();
+
+        let remaining_utxos: i64 = connection
+            .query_row("SELECT COUNT(*) FROM utxos", [], |row| row.get(0))
+            .unwrap();
+        let remaining_spent: i64 = connection
+            .query_row("SELECT COUNT(*) FROM spent_outputs", [], |row| row.get(0))
+            .unwrap();
+        let snapshot_markers: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM chain_metadata
+                 WHERE key = 'utxo_state_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(remaining_utxos, 0);
+        assert_eq!(remaining_spent, 0);
+        assert_eq!(snapshot_markers, 0);
     }
 
     #[test]
@@ -1015,6 +1171,7 @@ mod tests {
         let reward_outpoint = crate::block_reward_outpoint(&chain.blocks[1]);
 
         let mut spend = UtxoTransaction {
+            network_id: crate::cheraks_mainnet_id(),
             inputs: vec![UtxoInput {
                 previous_output: reward_outpoint.clone(),
                 public_key: [0u8; 32],
@@ -1066,6 +1223,11 @@ mod tests {
             chain.latest_block().hash()
         );
         assert!(restored_ledger.is_spent(&reward_outpoint));
+        assert_eq!(
+            restored_chain.blocks[2].utxo_transactions[0].network_id,
+            spend.network_id
+        );
+
         assert!(restored_ledger.get_unspent(&reward_outpoint).is_none());
         assert_eq!(
             restored_ledger

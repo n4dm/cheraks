@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, fs, path::Path};
 
 use crate::{UtxoLedger, UtxoTransaction, UtxoValidationError};
 
@@ -113,6 +114,39 @@ impl UtxoMempool {
     pub fn transactions(&self) -> impl Iterator<Item = &UtxoTransaction> {
         self.transactions.iter()
     }
+
+    /// Serializes pending transactions to a JSON file.
+    pub fn save_json(&self, path: &Path) -> Result<(), String> {
+        let payload = PersistedMempool {
+            transactions: self.transactions.clone(),
+        };
+        let encoded = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("mempool encode error: {e}"))?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("mempool dir error: {e}"))?;
+            }
+        }
+        fs::write(path, encoded).map_err(|e| format!("mempool write error: {e}"))
+    }
+
+    /// Loads pending transactions from a JSON file and validates them against `confirmed_ledger`.
+    pub fn load_json(path: &Path, confirmed_ledger: &UtxoLedger) -> Result<Self, String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("mempool read error: {e}"))?;
+        let payload: PersistedMempool =
+            serde_json::from_str(&raw).map_err(|e| format!("mempool parse error: {e}"))?;
+        let mut pool = Self::new(confirmed_ledger);
+        for tx in payload.transactions {
+            pool.add_transaction(tx)
+                .map_err(|e| format!("persisted mempool tx rejected: {e}"))?;
+        }
+        Ok(pool)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedMempool {
+    transactions: Vec<UtxoTransaction>,
 }
 
 #[cfg(test)]
@@ -145,6 +179,7 @@ mod tests {
         amount_units: u64,
     ) -> UtxoTransaction {
         let mut transaction = UtxoTransaction {
+            network_id: crate::cheraks_mainnet_id(),
             inputs: vec![UtxoInput {
                 previous_output: outpoint,
                 public_key: [0u8; 32],
@@ -346,6 +381,7 @@ mod tests {
             .unwrap();
 
         let mut parent = UtxoTransaction {
+            network_id: crate::cheraks_mainnet_id(),
             inputs: vec![UtxoInput {
                 previous_output: initial_outpoint,
                 public_key: [0u8; 32],
@@ -401,6 +437,7 @@ mod tests {
             .unwrap();
 
         let mut parent = UtxoTransaction {
+            network_id: crate::cheraks_mainnet_id(),
             inputs: vec![UtxoInput {
                 previous_output: initial_outpoint,
                 public_key: [0u8; 32],

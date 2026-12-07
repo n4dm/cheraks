@@ -2,6 +2,18 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Unique 32-byte identifier for a Cheraks network.
+pub type NetworkId = [u8; 32];
+
+/// Returns the permanent identifier for Cheraks Mainnet.
+pub fn cheraks_mainnet_id() -> NetworkId {
+    Sha256::digest(b"CHERAKS:MAINNET:V1").into()
+}
+
+/// Network configuration and Mainnet/Testnet definitions.
+pub mod network;
+pub mod wallet;
+
 /// One CHK equals 100 million atomic units, as in Bitcoin's decimal precision.
 pub const ATOMIC_UNITS_PER_CHK: u64 = 100_000_000;
 pub const MAX_SUPPLY_CHK: u64 = 21_000_000;
@@ -218,22 +230,74 @@ fn is_valid_address(address: &str) -> bool {
 }
 
 /// Identifies one previously created unspent transaction output.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct UtxoOutPoint {
     pub transaction_id: [u8; 32],
     pub output_index: u32,
 }
 
+mod sig64_serde {
+    use serde::de::{Error as _, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S>(bytes: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut tuple = serializer.serialize_tuple(64)?;
+        for b in bytes {
+            tuple.serialize_element(b)?;
+        }
+        tuple.end()
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Array64Visitor;
+
+        impl<'de> Visitor<'de> for Array64Visitor {
+            type Value = [u8; 64];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array of 64 bytes")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<[u8; 64], A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut arr = [0u8; 64];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<u8>()?.is_some() {
+                    return Err(A::Error::invalid_length(65, &self));
+                }
+                Ok(arr)
+            }
+        }
+
+        deserializer.deserialize_tuple(64, Array64Visitor)
+    }
+}
+
 /// References an output and authorizes spending it with an Ed25519 signature.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UtxoInput {
     pub previous_output: UtxoOutPoint,
     pub public_key: [u8; 32],
+    #[serde(with = "sig64_serde")]
     pub signature: [u8; 64],
 }
 
 /// A spendable amount assigned to a public-key-derived owner address.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UtxoOutput {
     pub recipient: String,
     pub amount_units: u64,
@@ -242,8 +306,9 @@ pub struct UtxoOutput {
 /// A transaction spending existing outputs and creating new outputs.
 ///
 /// This isolated model does not yet modify the blockchain's consensus rules.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UtxoTransaction {
+    pub network_id: NetworkId,
     pub inputs: Vec<UtxoInput>,
     pub outputs: Vec<UtxoOutput>,
 }
@@ -261,6 +326,7 @@ pub enum UtxoValidationError {
     OutputsExceedInputs,
     OutputAlreadyExists,
     TransactionIdCollision,
+    NetworkMismatch,
 }
 
 impl std::fmt::Display for UtxoValidationError {
@@ -279,17 +345,27 @@ impl std::fmt::Display for UtxoValidationError {
             Self::TransactionIdCollision => {
                 write!(f, "transaction ID collides with existing ledger state")
             }
+            Self::NetworkMismatch => {
+                write!(f, "transaction belongs to a different network")
+            }
         }
     }
 }
 
 impl std::error::Error for UtxoValidationError {}
 
+impl Default for UtxoLedger {
+    fn default() -> Self {
+        Self::new_for_network(cheraks_mainnet_id())
+    }
+}
+
 impl UtxoTransaction {
     /// Canonical bytes covered by every input signature.
     /// All inputs authorize the same transaction body, excluding signatures.
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = b"CHERAKS-UTXO-TX-V1".to_vec();
+        let mut bytes = b"CHERAKS-UTXO-TX-V2".to_vec();
+        bytes.extend_from_slice(&self.network_id);
         bytes.extend_from_slice(&(self.inputs.len() as u64).to_be_bytes());
 
         for input in &self.inputs {
@@ -421,8 +497,9 @@ impl UtxoTransaction {
 ///
 /// This is a prototype ledger, not yet integrated with block consensus or
 /// persistent storage.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UtxoLedger {
+    network_id: NetworkId,
     unspent: std::collections::HashMap<UtxoOutPoint, UtxoOutput>,
     spent: std::collections::HashMap<UtxoOutPoint, [u8; 32]>,
 }
@@ -433,7 +510,7 @@ impl UtxoTransaction {
     /// Signatures are included in the ID but excluded from signing_bytes(),
     /// avoiding a circular dependency between signatures and the transaction ID.
     pub fn transaction_id(&self) -> [u8; 32] {
-        let mut bytes = b"CHERAKS-UTXO-ID-V1".to_vec();
+        let mut bytes = b"CHERAKS-UTXO-ID-V2".to_vec();
         bytes.extend_from_slice(&self.signing_bytes());
 
         for input in &self.inputs {
@@ -447,6 +524,10 @@ impl UtxoTransaction {
 impl UtxoLedger {
     /// Calculates the fee of a valid transaction using the current ledger state.
     pub fn transaction_fee(&self, tx: &UtxoTransaction) -> Result<u64, UtxoValidationError> {
+        if tx.network_id != self.network_id {
+            return Err(UtxoValidationError::NetworkMismatch);
+        }
+
         tx.validate(&self.unspent, &self.spent)?;
 
         let input_total = tx.inputs.iter().try_fold(0u64, |total, input| {
@@ -473,6 +554,20 @@ impl UtxoLedger {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty ledger for a specific network.
+    pub fn new_for_network(network_id: NetworkId) -> Self {
+        Self {
+            network_id,
+            unspent: std::collections::HashMap::new(),
+            spent: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Returns this ledger's network identifier.
+    pub fn network_id(&self) -> NetworkId {
+        self.network_id
     }
 
     /// Returns an unspent output without allowing callers to mutate the ledger.
@@ -541,6 +636,10 @@ impl UtxoLedger {
         &mut self,
         tx: &UtxoTransaction,
     ) -> Result<[u8; 32], UtxoValidationError> {
+        if tx.network_id != self.network_id {
+            return Err(UtxoValidationError::NetworkMismatch);
+        }
+
         tx.validate(&self.unspent, &self.spent)?;
 
         let txid = tx.transaction_id();
@@ -582,6 +681,7 @@ impl UtxoLedger {
 }
 
 pub(crate) struct BlockStorageData {
+    pub network_id: NetworkId,
     pub height: u64,
     pub timestamp: u64,
     pub previous_hash: String,
@@ -597,6 +697,7 @@ pub(crate) struct BlockStorageData {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
+    network_id: NetworkId,
     height: u64,
     timestamp: u64,
     previous_hash: String,
@@ -611,6 +712,11 @@ pub struct Block {
 }
 
 impl Block {
+    /// Returns the network this block belongs to.
+    pub fn network_id(&self) -> NetworkId {
+        self.network_id
+    }
+
     /// Returns the block's height.
     pub fn height(&self) -> u64 {
         self.height
@@ -669,6 +775,7 @@ impl Block {
     /// Restores a block from trusted storage fields, checking its saved proof of work.
     pub(crate) fn from_storage(storage: BlockStorageData) -> Option<Self> {
         let block = Self {
+            network_id: storage.network_id,
             height: storage.height,
             timestamp: storage.timestamp,
             previous_hash: storage.previous_hash,
@@ -685,8 +792,27 @@ impl Block {
         block.has_valid_proof().then_some(block)
     }
 
+    /// Creates a Mainnet block for backwards compatibility.
     pub fn new(height: u64, previous_hash: String, data: String, difficulty: usize) -> Self {
+        Self::new_for_network(
+            height,
+            previous_hash,
+            data,
+            difficulty,
+            cheraks_mainnet_id(),
+        )
+    }
+
+    /// Creates a block bound to an explicit network.
+    pub fn new_for_network(
+        height: u64,
+        previous_hash: String,
+        data: String,
+        difficulty: usize,
+        network_id: NetworkId,
+    ) -> Self {
         Self {
+            network_id,
             height,
             timestamp: unix_timestamp(),
             previous_hash,
@@ -702,7 +828,8 @@ impl Block {
     }
 
     pub fn calculate_hash(&self) -> String {
-        let mut payload = Vec::new();
+        let mut payload = b"CHERAKS-BLOCK-V2".to_vec();
+        payload.extend_from_slice(&self.network_id);
 
         // Length-prefix variable-size fields to avoid delimiter ambiguity.
         for field in [
@@ -798,10 +925,40 @@ impl Block {
 
 #[derive(Clone, Debug)]
 pub struct Blockchain {
+    network_id: NetworkId,
     blocks: Vec<Block>,
     difficulty: usize,
     issued_units: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UtxoMiningError {
+    UnsupportedDifficulty,
+    SupplyCapReached,
+    InvalidRewardAddress,
+    InvalidTransaction(UtxoValidationError),
+    FeeOverflow,
+    MiningFailed,
+    BlockRejected(BlockAcceptanceError),
+    InvalidResultingLedger,
+}
+
+impl std::fmt::Display for UtxoMiningError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedDifficulty => write!(f, "unsupported mining difficulty"),
+            Self::SupplyCapReached => write!(f, "maximum CHK supply has been reached"),
+            Self::InvalidRewardAddress => write!(f, "invalid miner reward address"),
+            Self::InvalidTransaction(error) => write!(f, "invalid UTXO transaction: {error}"),
+            Self::FeeOverflow => write!(f, "transaction fee total overflow"),
+            Self::MiningFailed => write!(f, "proof-of-work mining failed"),
+            Self::BlockRejected(error) => write!(f, "block rejected: {error}"),
+            Self::InvalidResultingLedger => write!(f, "resulting UTXO ledger is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for UtxoMiningError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransactionBlockError {
@@ -861,6 +1018,7 @@ pub enum BlockAcceptanceError {
     InvalidReward,
     SupplyCapReached,
     InvalidUtxoLedger,
+    NetworkMismatch,
 }
 
 impl std::fmt::Display for BlockAcceptanceError {
@@ -885,6 +1043,9 @@ impl std::fmt::Display for BlockAcceptanceError {
             }
             Self::SupplyCapReached => write!(f, "maximum CHK supply has been reached"),
             Self::InvalidUtxoLedger => write!(f, "candidate chain fails UTXO ledger validation"),
+            Self::NetworkMismatch => {
+                write!(f, "block, chain, or UTXO ledger belongs to another network")
+            }
         }
     }
 }
@@ -893,11 +1054,22 @@ impl std::error::Error for BlockAcceptanceError {}
 
 impl Blockchain {
     pub fn new(difficulty: usize) -> Self {
-        Self::try_new(difficulty)
-            .expect("invalid blockchain configuration; use Blockchain::try_new to handle errors")
+        Self::new_for_network(difficulty, cheraks_mainnet_id())
+    }
+
+    pub fn new_for_network(difficulty: usize, network_id: NetworkId) -> Self {
+        Self::try_new_for_network(difficulty, network_id)
+            .expect("invalid blockchain configuration; use try_new_for_network to handle errors")
     }
 
     pub fn try_new(difficulty: usize) -> Result<Self, BlockchainError> {
+        Self::try_new_for_network(difficulty, cheraks_mainnet_id())
+    }
+
+    pub fn try_new_for_network(
+        difficulty: usize,
+        network_id: NetworkId,
+    ) -> Result<Self, BlockchainError> {
         if difficulty > MAX_DIFFICULTY {
             return Err(BlockchainError::UnsupportedDifficulty {
                 requested: difficulty,
@@ -905,11 +1077,12 @@ impl Blockchain {
             });
         }
 
-        let mut genesis = Block::new(
+        let mut genesis = Block::new_for_network(
             0,
             "0".repeat(64),
             "Cheraks genesis block — test coins have no monetary value".into(),
             difficulty,
+            network_id,
         );
 
         if !genesis.mine() {
@@ -917,6 +1090,7 @@ impl Blockchain {
         }
 
         Ok(Self {
+            network_id,
             blocks: vec![genesis],
             difficulty,
             issued_units: 0,
@@ -928,14 +1102,21 @@ impl Blockchain {
         blocks: Vec<Block>,
         difficulty: usize,
         issued_units: u64,
+        network_id: NetworkId,
     ) -> Option<Self> {
         let chain = Self {
+            network_id,
             blocks,
             difficulty,
             issued_units,
         };
 
         chain.is_valid().then_some(chain)
+    }
+
+    /// Returns the network identifier for this chain.
+    pub fn network_id(&self) -> NetworkId {
+        self.network_id
     }
 
     pub fn latest_block(&self) -> &Block {
@@ -983,7 +1164,13 @@ impl Blockchain {
         let previous_hash = self.latest_block().hash.clone();
         let payload = format!("reward_units={reward};{}", data.into());
 
-        let mut block = Block::new(height, previous_hash, payload, self.difficulty);
+        let mut block = Block::new_for_network(
+            height,
+            previous_hash,
+            payload,
+            self.difficulty,
+            self.network_id,
+        );
         block.reward_address = reward_address;
 
         if !block.mine() {
@@ -1012,7 +1199,13 @@ impl Blockchain {
         let previous_hash = self.latest_block().hash.clone();
         let payload = format!("reward_units={reward};{}", data.into());
 
-        let mut block = Block::new(height, previous_hash, payload, self.difficulty);
+        let mut block = Block::new_for_network(
+            height,
+            previous_hash,
+            payload,
+            self.difficulty,
+            self.network_id,
+        );
         if !block.mine() {
             return None;
         }
@@ -1049,7 +1242,13 @@ impl Blockchain {
         let previous_hash = self.latest_block().hash.clone();
         let payload = format!("reward_units={reward};{}", data.into());
 
-        let mut block = Block::new(height, previous_hash, payload, self.difficulty);
+        let mut block = Block::new_for_network(
+            height,
+            previous_hash,
+            payload,
+            self.difficulty,
+            self.network_id,
+        );
         block.transactions = transactions;
 
         if !block.mine() {
@@ -1090,7 +1289,13 @@ impl Blockchain {
         let previous_hash = self.latest_block().hash.clone();
         let payload = format!("reward_units={reward};{}", data.into());
 
-        let mut block = Block::new(height, previous_hash, payload, self.difficulty);
+        let mut block = Block::new_for_network(
+            height,
+            previous_hash,
+            payload,
+            self.difficulty,
+            self.network_id,
+        );
         block.signed_transactions = transactions;
         if !block.mine() {
             return Err(TransactionBlockError::MiningFailed);
@@ -1101,13 +1306,115 @@ impl Blockchain {
         Ok(self.blocks.last().expect("just appended a block"))
     }
 
+    /// Mines and atomically accepts a block containing pending UTXO transactions.
+    ///
+    /// The miner receives the block subsidy plus transaction fees.
+    /// Only the subsidy counts toward the maximum supply.
+    pub fn mine_block_with_utxo_mempool(
+        &mut self,
+        data: impl Into<String>,
+        reward_address: impl Into<String>,
+        mempool: &mut crate::mempool::UtxoMempool,
+        initial_ledger: &UtxoLedger,
+    ) -> Result<&Block, UtxoMiningError> {
+        if self.difficulty > MAX_DIFFICULTY {
+            return Err(UtxoMiningError::UnsupportedDifficulty);
+        }
+
+        let reward_address = reward_address.into();
+        if !is_valid_address(&reward_address) {
+            return Err(UtxoMiningError::InvalidRewardAddress);
+        }
+
+        if initial_ledger.network_id() != self.network_id {
+            return Err(UtxoMiningError::BlockRejected(
+                BlockAcceptanceError::NetworkMismatch,
+            ));
+        }
+
+        let mut working_ledger = self
+            .replay_utxo_ledger(initial_ledger)
+            .ok_or(UtxoMiningError::InvalidResultingLedger)?;
+
+        let remaining = MAX_SUPPLY_UNITS.saturating_sub(self.issued_units);
+        if remaining == 0 {
+            return Err(UtxoMiningError::SupplyCapReached);
+        }
+
+        let height = self.blocks.len() as u64;
+        let subsidy = calculate_block_reward(height);
+
+        if subsidy > remaining {
+            return Err(UtxoMiningError::SupplyCapReached);
+        }
+
+        let transactions: Vec<UtxoTransaction> = mempool.transactions().cloned().collect();
+
+        let mut total_fees = 0u64;
+
+        for transaction in &transactions {
+            let fee = working_ledger
+                .transaction_fee(transaction)
+                .map_err(UtxoMiningError::InvalidTransaction)?;
+
+            total_fees = total_fees
+                .checked_add(fee)
+                .ok_or(UtxoMiningError::FeeOverflow)?;
+
+            working_ledger
+                .apply_transaction(transaction)
+                .map_err(UtxoMiningError::InvalidTransaction)?;
+        }
+
+        subsidy
+            .checked_add(total_fees)
+            .ok_or(UtxoMiningError::FeeOverflow)?;
+
+        let previous_hash = self.latest_block().hash.clone();
+        let payload = format!(
+            "reward_units={subsidy};fee_units={total_fees};{}",
+            data.into()
+        );
+
+        let mut candidate = Block::new_for_network(
+            height,
+            previous_hash,
+            payload,
+            self.difficulty,
+            self.network_id,
+        );
+
+        candidate.reward_address = reward_address;
+        candidate.utxo_transactions = transactions;
+
+        if !candidate.mine() {
+            return Err(UtxoMiningError::MiningFailed);
+        }
+
+        let mut staged_chain = self.clone();
+
+        staged_chain
+            .accept_block_with_utxo_ledger(candidate, initial_ledger)
+            .map_err(UtxoMiningError::BlockRejected)?;
+
+        let confirmed_ledger = staged_chain
+            .replay_utxo_ledger(initial_ledger)
+            .ok_or(UtxoMiningError::InvalidResultingLedger)?;
+
+        *self = staged_chain;
+        mempool.reconcile(&confirmed_ledger);
+
+        Ok(self.blocks.last().expect("accepted block must exist"))
+    }
+
     pub fn is_valid(&self) -> bool {
         if self.blocks.is_empty() || self.difficulty > MAX_DIFFICULTY {
             return false;
         }
 
         let genesis = &self.blocks[0];
-        if genesis.height != 0
+        if genesis.network_id != self.network_id
+            || genesis.height != 0
             || genesis.previous_hash != "0".repeat(64)
             || genesis.data != "Cheraks genesis block — test coins have no monetary value"
             || !genesis.reward_address.is_empty()
@@ -1123,7 +1430,8 @@ impl Blockchain {
         let mut expected_issued = 0u64;
         for (index, block) in self.blocks.iter().enumerate().skip(1) {
             let previous = &self.blocks[index - 1];
-            if block.height != index as u64
+            if block.network_id != self.network_id
+                || block.height != index as u64
                 || block.previous_hash != previous.hash
                 || block.difficulty != self.difficulty
                 || !block.has_valid_proof()
@@ -1160,6 +1468,11 @@ impl Blockchain {
     ) -> Result<(), BlockAcceptanceError> {
         if !self.is_valid() {
             return Err(BlockAcceptanceError::InvalidExistingChain);
+        }
+
+        if candidate.network_id != self.network_id || initial_ledger.network_id() != self.network_id
+        {
+            return Err(BlockAcceptanceError::NetworkMismatch);
         }
 
         if candidate.height != self.blocks.len() as u64 {
@@ -1221,7 +1534,7 @@ impl Blockchain {
     /// address do not create reward UTXOs. A block's reward cannot be spent
     /// in that same block.
     pub fn replay_utxo_ledger(&self, initial_ledger: &UtxoLedger) -> Option<UtxoLedger> {
-        if !self.is_valid() {
+        if initial_ledger.network_id() != self.network_id || !self.is_valid() {
             return None;
         }
 
@@ -1346,6 +1659,53 @@ mod unit_tests {
 
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn block_hash_commits_to_network_id() {
+        let mainnet = Block::new_for_network(
+            1,
+            "previous".into(),
+            "same data".into(),
+            0,
+            cheraks_mainnet_id(),
+        );
+        let testnet = Block::new_for_network(
+            1,
+            "previous".into(),
+            "same data".into(),
+            0,
+            crate::network::NetworkConfig::testnet().network_id,
+        );
+
+        assert_ne!(mainnet.calculate_hash(), testnet.calculate_hash());
+    }
+
+    #[test]
+    fn rejects_block_from_another_network() {
+        let mut mainnet = Blockchain::new(0);
+        let mut testnet =
+            Blockchain::new_for_network(0, crate::network::NetworkConfig::testnet().network_id);
+
+        let candidate = testnet
+            .mine_block_to("testnet candidate", "miner_001")
+            .expect("testnet block should be mined")
+            .clone();
+
+        assert_eq!(
+            mainnet.accept_block_with_utxo_ledger(candidate, &UtxoLedger::new()),
+            Err(BlockAcceptanceError::NetworkMismatch)
+        );
+        assert_eq!(mainnet.block_count(), 1);
+    }
+
+    #[test]
+    fn utxo_replay_rejects_ledger_from_another_network() {
+        let mainnet = Blockchain::new(0);
+        let testnet_ledger =
+            UtxoLedger::new_for_network(crate::network::NetworkConfig::testnet().network_id);
+
+        assert!(mainnet.replay_utxo_ledger(&testnet_ledger).is_none());
+    }
 
     #[test]
     fn rejects_legacy_transaction_in_genesis_block() {
@@ -1528,6 +1888,7 @@ mod unit_tests {
         amount_units: u64,
     ) -> UtxoTransaction {
         let mut tx = UtxoTransaction {
+            network_id: cheraks_mainnet_id(),
             inputs: vec![UtxoInput {
                 previous_output: outpoint,
                 public_key: [0u8; 32],
@@ -1540,6 +1901,350 @@ mod unit_tests {
         };
         assert!(tx.sign_all_inputs(std::slice::from_ref(key)));
         tx
+    }
+
+    #[test]
+    fn utxo_mining_rejects_invalid_pending_transaction_without_state_changes() {
+        let sender_key = SigningKey::from_bytes(&rand::random());
+        let miner_key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&miner_key.verifying_key().to_bytes());
+
+        let (outpoint, output) = sample_utxo(&sender_key, 100);
+        let mut funded_ledger = UtxoLedger::new();
+        funded_ledger
+            .insert_initial_output(outpoint.clone(), output)
+            .expect("initial UTXO should be inserted");
+
+        let transaction = sample_spend(&sender_key, outpoint, 99);
+        let transaction_id = transaction.transaction_id();
+
+        let mut mempool = crate::mempool::UtxoMempool::new(&funded_ledger);
+        mempool
+            .add_transaction(transaction)
+            .expect("valid transaction should enter mempool");
+
+        let empty_ledger = UtxoLedger::new();
+        let mut chain = Blockchain::new(0);
+        let original_block_count = chain.blocks.len();
+        let original_latest_hash = chain.latest_block().hash.clone();
+        let original_issued_units = chain.issued_units;
+
+        let result = chain.mine_block_with_utxo_mempool(
+            "invalid pending transaction test",
+            miner_address,
+            &mut mempool,
+            &empty_ledger,
+        );
+
+        assert_eq!(
+            result,
+            Err(UtxoMiningError::InvalidTransaction(
+                UtxoValidationError::InputNotFound
+            ))
+        );
+        assert_eq!(chain.blocks.len(), original_block_count);
+        assert_eq!(chain.latest_block().hash, original_latest_hash);
+        assert_eq!(chain.issued_units, original_issued_units);
+        assert_eq!(mempool.len(), 1);
+        assert!(mempool.contains(&transaction_id));
+    }
+
+    #[test]
+    fn mines_block_with_empty_utxo_mempool() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+
+        let initial_ledger = UtxoLedger::new();
+        let mut mempool = crate::mempool::UtxoMempool::new(&initial_ledger);
+        let mut chain = Blockchain::new(0);
+
+        let reward_outpoint = {
+            let block = chain
+                .mine_block_with_utxo_mempool(
+                    "empty UTXO mempool test",
+                    miner_address.clone(),
+                    &mut mempool,
+                    &initial_ledger,
+                )
+                .expect("block should mine with an empty mempool");
+
+            assert_eq!(block.height, 1);
+            assert!(block.utxo_transactions.is_empty());
+            assert!(block.has_valid_proof());
+
+            block_reward_outpoint(block)
+        };
+
+        assert!(mempool.is_empty());
+        assert_eq!(chain.issued_units, INITIAL_BLOCK_REWARD_UNITS);
+
+        let replayed = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("mined chain should replay successfully");
+
+        let reward = replayed
+            .get_unspent(&reward_outpoint)
+            .expect("miner reward should exist");
+
+        assert_eq!(reward.recipient, miner_address);
+        assert_eq!(reward.amount_units, INITIAL_BLOCK_REWARD_UNITS);
+    }
+
+    #[test]
+    fn mines_block_with_signed_utxo_mempool_transaction() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let miner_key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&miner_key.verifying_key().to_bytes());
+
+        let (outpoint, output) = sample_utxo(&key, 100);
+        let mut initial_ledger = UtxoLedger::new();
+        initial_ledger
+            .insert_initial_output(outpoint.clone(), output)
+            .expect("initial UTXO should be inserted");
+
+        let transaction = sample_spend(&key, outpoint, 99);
+        let transaction_id = transaction.transaction_id();
+
+        let mut mempool = crate::mempool::UtxoMempool::new(&initial_ledger);
+        mempool
+            .add_transaction(transaction)
+            .expect("valid signed transaction should enter mempool");
+
+        assert_eq!(mempool.len(), 1);
+        assert!(mempool.contains(&transaction_id));
+
+        let mut chain = Blockchain::new(0);
+
+        let reward_outpoint = {
+            let block = chain
+                .mine_block_with_utxo_mempool(
+                    "signed UTXO mempool transaction test",
+                    miner_address.clone(),
+                    &mut mempool,
+                    &initial_ledger,
+                )
+                .expect("block containing valid signed transaction should mine");
+
+            assert_eq!(block.height, 1);
+            assert_eq!(block.utxo_transactions.len(), 1);
+            assert_eq!(block.utxo_transactions[0].transaction_id(), transaction_id);
+            assert!(block.has_valid_proof());
+
+            block_reward_outpoint(block)
+        };
+
+        assert!(mempool.is_empty());
+        assert!(!mempool.contains(&transaction_id));
+        assert_eq!(chain.issued_units, INITIAL_BLOCK_REWARD_UNITS);
+
+        let replayed = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("chain with signed transaction should replay");
+
+        let recipient_outpoint = UtxoOutPoint {
+            transaction_id,
+            output_index: 0,
+        };
+        let recipient_output = replayed
+            .get_unspent(&recipient_outpoint)
+            .expect("recipient output should exist");
+
+        assert_eq!(recipient_output.recipient, "recipient_01");
+        assert_eq!(recipient_output.amount_units, 99);
+
+        let miner_reward = replayed
+            .get_unspent(&reward_outpoint)
+            .expect("miner reward should exist");
+
+        assert_eq!(miner_reward.recipient, miner_address);
+        assert_eq!(miner_reward.amount_units, INITIAL_BLOCK_REWARD_UNITS + 1);
+    }
+
+    #[test]
+    fn mines_block_with_empty_utxo_mempool_testnet() {
+        let testnet_id = crate::network::NetworkConfig::testnet().network_id;
+        let key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&key.verifying_key().to_bytes());
+
+        let initial_ledger = UtxoLedger::new_for_network(testnet_id);
+        let mut mempool = crate::mempool::UtxoMempool::new(&initial_ledger);
+        let mut chain = Blockchain::new_for_network(0, testnet_id);
+
+        assert_eq!(chain.network_id, testnet_id);
+
+        let reward_outpoint = {
+            let block = chain
+                .mine_block_with_utxo_mempool(
+                    "empty testnet UTXO mempool test",
+                    miner_address.clone(),
+                    &mut mempool,
+                    &initial_ledger,
+                )
+                .expect("testnet block should mine with an empty mempool");
+
+            assert_eq!(block.height, 1);
+            assert_eq!(block.network_id, testnet_id);
+            assert!(block.utxo_transactions.is_empty());
+            assert!(block.has_valid_proof());
+
+            block_reward_outpoint(block)
+        };
+
+        assert!(mempool.is_empty());
+        assert_eq!(chain.issued_units, INITIAL_BLOCK_REWARD_UNITS);
+        assert!(chain.is_valid());
+
+        let replayed = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("mined testnet chain should replay successfully");
+
+        let reward = replayed
+            .get_unspent(&reward_outpoint)
+            .expect("testnet miner reward should exist");
+
+        assert_eq!(reward.recipient, miner_address);
+        assert_eq!(reward.amount_units, INITIAL_BLOCK_REWARD_UNITS);
+    }
+
+    #[test]
+    fn mines_block_with_signed_utxo_mempool_transaction_testnet() {
+        let testnet_id = crate::network::NetworkConfig::testnet().network_id;
+        let key = SigningKey::from_bytes(&rand::random());
+        let miner_key = SigningKey::from_bytes(&rand::random());
+        let miner_address = encode_hex(&miner_key.verifying_key().to_bytes());
+
+        let (outpoint, output) = sample_utxo(&key, 100);
+        let mut initial_ledger = UtxoLedger::new_for_network(testnet_id);
+        initial_ledger
+            .insert_initial_output(outpoint.clone(), output)
+            .expect("initial testnet UTXO should be inserted");
+
+        let mut transaction = sample_spend(&key, outpoint, 99);
+        transaction.network_id = testnet_id;
+        assert!(transaction.sign_all_inputs(std::slice::from_ref(&key)));
+        let transaction_id = transaction.transaction_id();
+
+        let mut mempool = crate::mempool::UtxoMempool::new(&initial_ledger);
+        mempool
+            .add_transaction(transaction)
+            .expect("valid signed testnet transaction should enter mempool");
+
+        assert_eq!(mempool.len(), 1);
+        assert!(mempool.contains(&transaction_id));
+
+        let mut chain = Blockchain::new_for_network(0, testnet_id);
+        assert_eq!(chain.network_id, testnet_id);
+
+        let reward_outpoint = {
+            let block = chain
+                .mine_block_with_utxo_mempool(
+                    "signed testnet UTXO mempool transaction test",
+                    miner_address.clone(),
+                    &mut mempool,
+                    &initial_ledger,
+                )
+                .expect("testnet block containing valid signed transaction should mine");
+
+            assert_eq!(block.height, 1);
+            assert_eq!(block.network_id, testnet_id);
+            assert_eq!(block.utxo_transactions.len(), 1);
+            assert_eq!(block.utxo_transactions[0].transaction_id(), transaction_id);
+            assert!(block.has_valid_proof());
+
+            block_reward_outpoint(block)
+        };
+
+        assert!(mempool.is_empty());
+        assert!(!mempool.contains(&transaction_id));
+        assert_eq!(chain.issued_units, INITIAL_BLOCK_REWARD_UNITS);
+        assert!(chain.is_valid());
+
+        let replayed = chain
+            .replay_utxo_ledger(&initial_ledger)
+            .expect("testnet chain with signed transaction should replay");
+
+        let recipient_outpoint = UtxoOutPoint {
+            transaction_id,
+            output_index: 0,
+        };
+        let recipient_output = replayed
+            .get_unspent(&recipient_outpoint)
+            .expect("recipient output should exist");
+
+        assert_eq!(recipient_output.recipient, "recipient_01");
+        assert_eq!(recipient_output.amount_units, 99);
+
+        let miner_reward = replayed
+            .get_unspent(&reward_outpoint)
+            .expect("miner reward should exist");
+
+        assert_eq!(miner_reward.recipient, miner_address);
+        assert_eq!(miner_reward.amount_units, INITIAL_BLOCK_REWARD_UNITS + 1);
+    }
+
+    #[test]
+    fn utxo_ledger_rejects_transactions_from_other_networks() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let (outpoint, output) = sample_utxo(&key, 100);
+
+        let mainnet_tx = sample_spend(&key, outpoint.clone(), 90);
+
+        let testnet_id = crate::network::NetworkConfig::testnet().network_id;
+        let mut testnet_tx = mainnet_tx.clone();
+        testnet_tx.network_id = testnet_id;
+
+        // The signature must be created after setting the Testnet ID.
+        assert!(testnet_tx.sign_all_inputs(std::slice::from_ref(&key)));
+
+        let mut mainnet_ledger = UtxoLedger::new();
+        mainnet_ledger
+            .insert_initial_output(outpoint.clone(), output.clone())
+            .expect("Mainnet test output should be inserted");
+
+        let mut testnet_ledger = UtxoLedger::new_for_network(testnet_id);
+        testnet_ledger
+            .insert_initial_output(outpoint, output)
+            .expect("Testnet test output should be inserted");
+
+        assert_eq!(
+            mainnet_ledger.apply_transaction(&testnet_tx),
+            Err(UtxoValidationError::NetworkMismatch)
+        );
+        assert_eq!(
+            mainnet_ledger.transaction_fee(&testnet_tx),
+            Err(UtxoValidationError::NetworkMismatch)
+        );
+
+        assert_eq!(
+            testnet_ledger.apply_transaction(&mainnet_tx),
+            Err(UtxoValidationError::NetworkMismatch)
+        );
+        assert_eq!(
+            testnet_ledger.transaction_fee(&mainnet_tx),
+            Err(UtxoValidationError::NetworkMismatch)
+        );
+
+        // Rejected transactions must not change either ledger.
+        assert_eq!(mainnet_ledger.unspent_count(), 1);
+        assert_eq!(testnet_ledger.unspent_count(), 1);
+        assert_eq!(mainnet_ledger.spent_count(), 0);
+        assert_eq!(testnet_ledger.spent_count(), 0);
+    }
+
+    #[test]
+    fn utxo_network_id_changes_signing_bytes_and_transaction_id() {
+        let key = SigningKey::from_bytes(&rand::random());
+        let (outpoint, _) = sample_utxo(&key, 100);
+
+        let mainnet_tx = sample_spend(&key, outpoint.clone(), 90);
+
+        let testnet_id = crate::network::NetworkConfig::testnet().network_id;
+        let mut testnet_tx = mainnet_tx.clone();
+        testnet_tx.network_id = testnet_id;
+        assert!(testnet_tx.sign_all_inputs(std::slice::from_ref(&key)));
+
+        assert_ne!(mainnet_tx.signing_bytes(), testnet_tx.signing_bytes());
+        assert_ne!(mainnet_tx.transaction_id(), testnet_tx.transaction_id());
     }
 
     #[test]
@@ -1686,6 +2391,7 @@ mod unit_tests {
             .unwrap();
 
         let mut tx = UtxoTransaction {
+            network_id: cheraks_mainnet_id(),
             inputs: vec![
                 UtxoInput {
                     previous_output: outpoint_a.clone(),
